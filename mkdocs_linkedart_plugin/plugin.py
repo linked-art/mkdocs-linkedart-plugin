@@ -1,7 +1,10 @@
+import ast
+import inspect
 import json
 import os
 import re
 import sys
+import types
 import urllib
 import uuid
 from collections import OrderedDict
@@ -20,6 +23,68 @@ vocab.add_art_setter()
 vocab.add_attribute_assignment_check()
 vocab.conceptual_only_parts()
 vocab.set_linked_art_uri_segments()
+
+# crom examples come from markdown files, which may arrive via untrusted PRs.
+# Only allow the small subset of Python the examples need: assignments,
+# attribute access, calls, subscripts and literals. No imports, loops,
+# function definitions, comprehensions, or underscore attributes (which are
+# the usual way out of a restricted exec).
+ALLOWED_NODES = (
+    ast.Module,
+    ast.Assign,
+    ast.Expr,
+    ast.Call,
+    ast.Attribute,
+    ast.Name,
+    ast.Load,
+    ast.Store,
+    ast.Constant,
+    ast.Subscript,
+    ast.keyword,
+    ast.List,
+    ast.Tuple,
+    ast.Dict,
+    ast.UnaryOp,
+    ast.USub,
+    ast.BinOp,
+    ast.Add,
+)
+ALLOWED_PRIVATE_ATTRS = {"_label", "_complete"}
+
+
+def _safe_namespace(mod, extra=()):
+    # Expose only the classes and functions of a module: not the modules it
+    # imports (os, sys, ...) nor the factory instance.
+    return types.SimpleNamespace(
+        **{
+            k: v
+            for k, v in vars(mod).items()
+            if not k.startswith("_")
+            and (inspect.isclass(v) or inspect.isfunction(v) or k in extra)
+        }
+    )
+
+
+def compile_example(code):
+    tree = ast.parse(code, filename="<crom example>", mode="exec")
+    for node in ast.walk(tree):
+        if not isinstance(node, ALLOWED_NODES):
+            raise ValueError(
+                f"line {getattr(node, 'lineno', '?')}: {type(node).__name__} is not allowed in crom examples"
+            )
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr.startswith("_")
+            and node.attr not in ALLOWED_PRIVATE_ATTRS
+        ):
+            raise ValueError(
+                f"line {node.lineno}: attribute {node.attr!r} is not allowed in crom examples"
+            )
+        if isinstance(node, ast.Name) and node.id.startswith("__"):
+            raise ValueError(
+                f"line {node.lineno}: name {node.id!r} is not allowed in crom examples"
+            )
+    return compile(tree, "<crom example>", "exec")
 
 
 class LinkedArtPlugin(BasePlugin):
@@ -120,9 +185,14 @@ class LinkedArtPlugin(BasePlugin):
         self.linked_art_profile = json.loads(d)
 
     def generate_example(self, code, page):
-        code = "global top\nfrom cromulent import model, vocab\n" + code
+        env = {
+            "__builtins__": {},
+            "model": _safe_namespace(model),
+            "vocab": _safe_namespace(vocab, extra=("instances",)),
+        }
         try:
-            exec(code)
+            exec(compile_example(code), env)
+            top = env["top"]
         except Exception as e:
             print(f">>> In {page}, got: {e}")
             print(code)
